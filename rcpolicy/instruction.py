@@ -1,0 +1,196 @@
+from __future__ import annotations
+import math
+import re
+from dataclasses import dataclass, field
+from .world import Goal, PartState
+KIND_WORDS = {'bolt': 'bolt', 'bolts': 'bolt', 'screw': 'bolt', 'screws': 'bolt', 'cap screw': 'bolt', 'nut': 'nut', 'nuts': 'nut', 'hex nut': 'nut', 'washer': 'washer', 'washers': 'washer', 'spacer': 'washer', 'ring': 'washer'}
+SMALL = ('smaller', 'smallest', 'shorter', 'shortest', 'thinner', 'thinnest', 'little', 'small', 'short')
+LARGE = ('larger', 'largest', 'bigger', 'biggest', 'longer', 'longest', 'thicker', 'thickest', 'large', 'big', 'long')
+SIZE_RE = re.compile('\\bm(12|16|20|24|30|33|36)\\b')
+MATCH_SEAT = {'bolt_m16x50': 'bore_m16', 'bolt_m24x70': 'bore_m24', 'bolt_m30x100': 'bore_m30', 'nut_m24': 'hex_m24', 'nut_m30': 'hex_m30', 'nut_m36': 'hex_m36', 'washer_m33': 'bore_m30'}
+
+@dataclass
+class Selector:
+    kind: str = ''
+    size: str = ''
+    extreme: str = ''
+    near: str = ''
+    far: str = ''
+
+@dataclass
+class AbstractGoal:
+    sel: Selector
+    seat: str = ''
+    seat_size: str = ''
+    seat_kind: str = ''
+    on: Selector | None = None
+    pose: str = ''
+
+@dataclass
+class ParsedInstruction:
+    goals: list[AbstractGoal] = field(default_factory=list)
+    ordered: bool = False
+    text: str = ''
+
+def _norm(text: str) -> str:
+    t = text.lower().replace('-', ' ')
+    t = re.sub('[^a-z0-9 ,.;]', ' ', t)
+    return re.sub('\\s+', ' ', t).strip()
+
+def _selector(phrase: str) -> Selector:
+    s = Selector()
+    for w, k in sorted(KIND_WORDS.items(), key=lambda kv: -len(kv[0])):
+        if re.search(f'\\b{w}\\b', phrase):
+            s.kind = k
+            break
+    m = SIZE_RE.search(phrase)
+    if m:
+        s.size = 'm' + m.group(1)
+    words = phrase.split()
+    if any((w in words for w in SMALL)):
+        s.extreme = 'small'
+    elif any((w in words for w in LARGE)):
+        s.extreme = 'large'
+    m = re.search('\\b(nearer|nearest|closer|closest|next) (to )?the (tray|robot|fixture|base)\\b', phrase)
+    if m:
+        s.near = 'robot' if m.group(3) == 'base' else m.group(3)
+    m = re.search('\\b(farther|farthest|further|furthest) (from|away from) the (tray|robot|fixture|base)\\b', phrase)
+    if m:
+        s.far = 'robot' if m.group(3) == 'base' else m.group(3)
+    return s
+
+def _clauses(text: str) -> tuple[list[str], bool]:
+    t = _norm(text)
+    ordered = bool(re.search('\\b(then|first|after that|afterwards|next|finally|before)\\b', t))
+    t = re.sub('^first,? ', '', t)
+    parts = re.split(',? (?:and then|then|after that|afterwards|finally)\\b,?|; |\\. ', t)
+    out: list[str] = []
+    for p in parts:
+        sub = re.split(',? and (?=(?:then )?(?:put |place |insert |seat |drop |move |set |slide |stand )?the )', p)
+        out.extend((x.strip(' ,.') for x in sub if x.strip(' ,.')))
+    return (out, ordered)
+
+def _target(clause: str, goal: AbstractGoal) -> None:
+    if re.search('\\b(tray|bin|box|container)\\b', clause):
+        goal.seat, goal.seat_kind = ('tray', 'tray')
+        if re.search('\\b(stand|standing|upright|on its head|head down)\\b', clause):
+            goal.pose = 'standing'
+        return
+    if re.search('\\b(hex(agonal)? (pocket|recess|socket|slot|seat)|pocket|recess)\\b', clause):
+        goal.seat_kind = 'pocket'
+    elif re.search('\\b(hole|bore|opening|socket)\\b', clause):
+        goal.seat_kind = 'hole'
+    m = re.search('\\b(smallest|smaller|largest|larger|biggest|bigger|middle) (round |circular |vertical )?(hole|bore|pocket|recess)', clause)
+    if m:
+        goal.seat_size = m.group(1)
+    m = re.search('\\bm(16|24|30|36) (round |circular |hex(agonal)? )?(hole|bore|pocket|recess)', clause)
+    if m:
+        goal.seat_size = 'm' + m.group(1)
+    if goal.seat_kind:
+        goal.seat = 'match'
+
+def parse(text: str) -> ParsedInstruction:
+    clauses, ordered = _clauses(text)
+    out = ParsedInstruction(ordered=ordered, text=text)
+    for c in clauses:
+        m = re.search('\\b(into|in|onto|on to|on|over|to|through|inside|around)\\b', c)
+        part_phrase = c[:m.start()] if m else c
+        rest = c[m.start():] if m else ''
+        sel = _selector(part_phrase)
+        if not sel.kind:
+            if out.goals:
+                sel = out.goals[-1].sel
+            else:
+                continue
+        goal = AbstractGoal(sel=sel)
+        on_m = re.search('\\b(onto|on to|on|around|over) the (standing )?(\\w+ )?(bolt|screw)\\b', rest)
+        through = re.search('\\bthrough (the|its) (\\w+ )?(washer|spacer)\\b|\\bthrough it\\b', c)
+        if sel.kind == 'washer' and on_m and (not re.search('\\b(hole|bore)\\b', rest)):
+            goal.on = _selector(rest[on_m.start():])
+            goal.seat = ''
+        else:
+            _target(rest or c, goal)
+            if through and sel.kind == 'bolt':
+                goal.on = Selector(kind='washer')
+                if not goal.seat:
+                    goal.seat, goal.seat_kind = ('match', 'hole')
+        out.goals.append(goal)
+    for i, g in enumerate(out.goals):
+        if g.seat or g.on is not None:
+            continue
+        donor = next((h for h in out.goals[i + 1:] if h.seat), None) or next((h for h in reversed(out.goals[:i]) if h.seat), None)
+        if donor is not None:
+            g.seat, g.seat_kind, g.seat_size, g.pose = (donor.seat, donor.seat_kind, donor.seat_size, donor.pose)
+    return out
+
+def _size_of(p: PartState) -> float:
+    if p.kind == 'bolt':
+        return p.diameter * 1000 + p.length * 100
+    return p.across_flats if p.kind == 'nut' else p.outer_diameter
+CLUTTER = ('nut_m12', 'nut_m16', 'nut_m20', 'washer_m12', 'washer_m16', 'washer_m20')
+
+def select(sel: Selector, parts: list[PartState], seats: dict, used: set[str]) -> PartState | None:
+    cands = [p for p in parts if p.name not in used and (not sel.kind or p.kind == sel.kind)]
+    if sel.size:
+        sized = [p for p in cands if f'_{sel.size}' in p.part_id]
+        cands = sized or cands
+    else:
+        main = [p for p in cands if p.part_id not in CLUTTER]
+        cands = main or cands
+    if not cands:
+        return None
+    if sel.near or sel.far:
+        ref = sel.near or sel.far
+        if ref == 'tray' and 'tray' in seats:
+            c = seats['tray'].xy
+        elif ref == 'fixture' and seats:
+            xs = [s.xy for s in seats.values()]
+            c = sum(xs) / len(xs)
+        else:
+            c = (0.0, 0.0)
+        key = lambda p: math.hypot(p.pos[0] - c[0], p.pos[1] - c[1])
+        return min(cands, key=key) if sel.near else max(cands, key=key)
+    if sel.extreme == 'small':
+        return min(cands, key=_size_of)
+    if sel.extreme == 'large':
+        return max(cands, key=_size_of)
+    return cands[0]
+
+def _seat_for(g: AbstractGoal, part: PartState, seats: dict) -> str:
+    if g.seat == 'tray':
+        return 'tray'
+    if g.seat_size.startswith('m'):
+        kind = 'hex' if g.seat_kind == 'pocket' else 'bore'
+        sid = f'{kind}_{g.seat_size}'
+        if sid in seats:
+            return sid
+    if g.seat_size in ('smallest', 'smaller', 'largest', 'larger', 'biggest', 'bigger', 'middle'):
+        kind = 'hex_pocket' if g.seat_kind == 'pocket' else 'hole_vertical'
+        ss = sorted((s for s in seats.values() if s.kind == kind), key=lambda s: s.diameter or s.across_flats)
+        if ss:
+            return (ss[0] if g.seat_size in ('smallest', 'smaller') else ss[1] if g.seat_size == 'middle' else ss[-1]).seat_id
+    return MATCH_SEAT.get(part.part_id, '')
+
+def resolve(parsed: ParsedInstruction, parts: list[PartState], seats: dict) -> list[Goal]:
+    used: set[str] = set()
+    out: list[Goal] = []
+    names: dict[int, str] = {}
+    for i, g in enumerate(parsed.goals):
+        p = select(g.sel, parts, seats, used)
+        if p is None:
+            continue
+        used.add(p.name)
+        names[i] = p.name
+        if g.on is not None and (not g.seat):
+            base = select(g.on, parts, seats, used)
+            if base is None:
+                continue
+            out.append(Goal(p.name, '', base.name, ''))
+            continue
+        seat = _seat_for(g, p, seats)
+        on = ''
+        if g.on is not None:
+            prev = [names[j] for j in names if j != i and parsed.goals[j].sel.kind == 'washer']
+            on = prev[-1] if prev else ''
+        out.append(Goal(p.name, seat, on, g.pose))
+    return out
